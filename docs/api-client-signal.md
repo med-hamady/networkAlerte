@@ -100,9 +100,43 @@ curl -k --max-time 60 \
   "site_name": "A2 CT1",
   "site_status": "up",
   "rocket_name": "A2-CT1-EST",
-  "rocket_status": "up"
+  "rocket_status": "up",
+  "lan_devices": {
+    "ok": true,
+    "message": "OK",
+    "devices": [
+      {
+        "ip": "172.16.0.34",
+        "mac": "70:A7:41:17:A6:9D",
+        "vendor": "Ubiquiti Inc",
+        "random_mac": false,
+        "hostname": "36326622MOHAMED"
+      }
+    ]
+  }
 }
 ```
+
+### Appareils branchés sur le LAN du CPE (`lan_devices`)
+
+Champ **ajouté en fin de réponse** : aucun des champs ci-dessus n'a changé.
+
+| Champ | Description |
+|---|---|
+| `lan_devices.ok` | `true` si la lecture a abouti. `false` sinon — jamais une erreur HTTP, le reste de la réponse n'en dépend pas |
+| `lan_devices.message` | `OK`, ou la raison : CPE hors ligne, en mode bridge, identifiants manquants, SSH injoignable, délai dépassé |
+| `devices[].ip` | IP de l'appareil sur le LAN du CPE (plage privée 172.16.x, **la même sur beaucoup de CPE** : c'est la MAC qui identifie) |
+| `devices[].mac` | MAC de l'appareil |
+| `devices[].vendor` | Fabricant déduit du préfixe de la MAC. `null` si la MAC est aléatoire (téléphones récents) — jamais un fabricant inventé |
+| `devices[].random_mac` | `true` si la MAC est « aléatoire » (bit local-admin) |
+| `devices[].hostname` | Nom annoncé par l'appareil en DHCP, ou `null` |
+
+- Lecture **en direct** par SSH sur le CPE (table ARP + baux DHCP), en lecture
+  seule, lancée **en parallèle** de la mesure de latence : elle n'allonge pas
+  l'appel. Plafonnée à 25 s.
+- `ok: false` avec `devices: []` veut dire **« on n'a pas pu lire »**, pas « aucun
+  appareil ». Un CPE lu sans appareil branché renvoie `ok: true` et `devices: []`.
+- Un CPE dont l'accès a été coupé pour impayé n'a en général aucun appareil.
 
 ### Catégories de signal (`quality`)
 

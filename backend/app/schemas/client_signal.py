@@ -14,6 +14,8 @@ import datetime
 
 from pydantic import BaseModel, Field
 
+from app.schemas.device import LanDevicesRead
+
 
 class ConnectedRocket(BaseModel):
     """Le Rocket (point d'accès) auquel le LR est rattaché.
@@ -134,4 +136,12 @@ class ClientSignalResponse(BaseModel):
         description="État du Rocket du client : up | down | unknown — renseigné "
         "UNIQUEMENT si site_status vaut up (site en panne ou indéterminé ⇒ null). "
         "null aussi si le Rocket n'est pas supervisé",
+    )
+    lan_devices: LanDevicesRead | None = Field(
+        default=None,
+        description="Appareils branchés sur le LAN du CPE (ip, mac, fabricant, nom "
+        "DHCP), lus EN DIRECT par SSH sur le CPE à cet appel. `ok=false` + `message` "
+        "quand la lecture est impossible (CPE hors ligne, en bridge, sans "
+        "identifiants, SSH injoignable) : jamais une liste vide trompeuse, et "
+        "jamais une erreur HTTP — le reste de la réponse n'en dépend pas",
     )

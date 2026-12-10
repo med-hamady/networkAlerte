@@ -19,6 +19,7 @@ Le consommateur doit prévoir un timeout en conséquence. La latence retombe sur
 n'aboutit pas (LR sans IP, sans identifiants, injoignable, ou sans transit).
 """
 
+import asyncio
 import datetime
 import logging
 
@@ -34,8 +35,9 @@ from app.schemas.client_signal import (
     HistoryCurve,
     HistoryPoint,
 )
-from app.schemas.device import normalize_mac
+from app.schemas.device import LanDevicesRead, normalize_mac
 from app.services import (
+    lan_devices_service,
     lr_metric_history_service,
     site_status_service,
     ssh_service,
@@ -45,6 +47,12 @@ from app.services import (
 logger = logging.getLogger(__name__)
 
 _M_SIGNAL = "signal_dbm"
+
+# Plafond de la lecture des appareils du LAN. Elle attend un créneau de la file
+# SSH partagée (4 à la fois) puis ouvre sa session : au-delà, on rend « lecture
+# impossible » plutôt que de retarder la réponse du tiers, qui n'attend d'abord
+# que le signal et la latence.
+_LAN_READ_TIMEOUT_S = 25
 
 # Courbes renvoyées au tiers, dans cet ordre. Toutes sont des clés de
 # `GRAPH_METRICS` : libellé, unité et seuil viennent de là, jamais recopiés.
@@ -155,7 +163,14 @@ async def get_client_signal(db: AsyncSession, mac: str) -> ClientSignalResponse 
     settings = get_settings()
     quality = classify_signal(signal_dbm, settings)
 
-    avg_rtt_ms, reason = await _measure_latency_live(db, lr, settings)
+    # Lecture du LAN lancée EN PARALLÈLE de la mesure de latence : elle ne dépend
+    # pas d'elle, et ajouter les deux bout à bout allongerait l'appel de ~3-8 s.
+    lan_task = asyncio.create_task(_read_lan_devices(lr))
+    try:
+        avg_rtt_ms, reason = await _measure_latency_live(db, lr, settings)
+    except BaseException:
+        lan_task.cancel()
+        raise
     latency_quality = classify_latency(avg_rtt_ms, settings)
 
     rocket = connected_rocket(lr)
@@ -182,7 +197,31 @@ async def get_client_signal(db: AsyncSession, mac: str) -> ClientSignalResponse 
         site_status=site_status,
         rocket_name=rocket.name if rocket else None,
         rocket_status=gated_rocket_status(site_status, rocket),
+        lan_devices=await lan_task,
     )
+
+
+async def _read_lan_devices(lr: Lr) -> LanDevicesRead:
+    """Appareils du LAN du CPE, en lecture seule — **ne lève jamais**.
+
+    Champ AJOUTÉ à la réponse : sa lecture ne doit pouvoir faire échouer ni
+    retarder au-delà de ``_LAN_READ_TIMEOUT_S`` ce que le tiers consomme déjà.
+    Toute défaillance devient ``ok=False`` + un message, jamais une erreur HTTP.
+    """
+    try:
+        raw = await asyncio.wait_for(
+            lan_devices_service.get_lan_devices(lr), timeout=_LAN_READ_TIMEOUT_S,
+        )
+        return LanDevicesRead(**raw)
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        return LanDevicesRead(
+            ok=False, message="Lecture du LAN trop longue (délai dépassé).", devices=[],
+        )
+    except Exception:
+        logger.warning("client-signal: lecture du LAN impossible (lr %s)", lr.id, exc_info=True)
+        return LanDevicesRead(ok=False, message="Lecture du LAN impossible.", devices=[])
 
 
 async def _find_lr(db: AsyncSession, mac: str) -> tuple[str, Lr | None]:

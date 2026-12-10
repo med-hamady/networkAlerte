@@ -4,7 +4,7 @@ import React from 'react'
 import useSWR, { useSWRConfig } from 'swr'
 import { controlPowerOutput, deleteDevice, endpoints, fetcher, runDiag } from '@/lib/api'
 import { PERM, usePermissions } from '@/lib/permissions'
-import type { DiagResult, PowerOutputAction, PowerOutputState } from '@/lib/api'
+import type { DiagResult, LanDevicesResult, PowerOutputAction, PowerOutputState } from '@/lib/api'
 import type { Device, DeviceMetrics, Lr, NetworkCapacity, RocketCapacity } from '@/lib/types'
 import { deviceLabel, formatDate, timeAgo, formatBytes, formatUptime, parentRocketId } from '@/lib/types'
 import { useThresholds } from '@/lib/useThresholds'
@@ -320,6 +320,11 @@ function ModalContent({ device, devices, onClose, onNavigate }: {
             </button>
           )}
         </Section>
+
+        {/* Appareils branchés derrière ce CPE (LAN du client). Lecture live par SSH
+            sur le CPE : le routeur de cœur ne voit que la MAC du CPE. Réservé aux
+            abonnés en ligne — un CPE éteint n'a rien à répondre. */}
+        {isLr && isUp && <LanDevicesSection deviceId={device.id} />}
 
         {/* Radio metrics */}
         {isRadio && metrics && (
@@ -1078,6 +1083,60 @@ function PowerOutputControl({ device }: { device: Device }) {
           </button>
         </div>
       )}
+    </Section>
+  )
+}
+
+function LanDevicesSection({ deviceId }: { deviceId: number }) {
+  // Pas de refreshInterval : chaque lecture ouvre une session SSH sur le CPE.
+  const { data, error, isLoading, mutate } = useSWR<LanDevicesResult>(
+    endpoints.deviceLanDevices(deviceId),
+    fetcher,
+    { revalidateOnFocus: false, shouldRetryOnError: false },
+  )
+  const devices = data?.devices ?? []
+  return (
+    <Section
+      title={
+        <span className="flex items-center justify-between normal-case tracking-normal">
+          <span className="uppercase tracking-widest">Appareil connecté sur ce CPE</span>
+          <button
+            onClick={() => mutate()}
+            className="text-blue-500 hover:text-blue-700 text-[11px] font-semibold"
+          >
+            Actualiser
+          </button>
+        </span>
+      }
+    >
+      {isLoading && <p className="text-blue-300 text-sm">Lecture du CPE…</p>}
+      {!isLoading && (error || (data && !data.ok)) && (
+        <p className="text-amber-600 text-sm">
+          {data?.message ?? 'Lecture impossible pour le moment.'}
+        </p>
+      )}
+      {!isLoading && data?.ok && devices.length === 0 && (
+        <p className="text-blue-300 text-sm">Aucun appareil détecté sur le LAN de ce CPE.</p>
+      )}
+      {devices.map(d => (
+        <div key={d.mac} className="border border-blue-50 rounded-lg p-2.5 space-y-1.5 bg-blue-50/30">
+          <MetricRow label="Adresse MAC" value={<span className="font-mono uppercase text-slate-600">{d.mac}</span>} />
+          <MetricRow label="Adresse IP" value={<span className="font-mono text-slate-700">{d.ip}</span>} />
+          <MetricRow
+            label="Modèle"
+            value={
+              <span className="text-slate-700">
+                {d.vendor
+                  ? d.vendor
+                  : d.random_mac
+                    ? <span className="text-blue-300" title="Adresse MAC générée par l'appareil (cas des téléphones récents) : le fabricant n'est pas lisible">MAC aléatoire — fabricant inconnu</span>
+                    : <span className="text-blue-300">fabricant inconnu</span>}
+                {d.hostname && <span className="block text-xs text-blue-400">{d.hostname}</span>}
+              </span>
+            }
+          />
+        </div>
+      ))}
     </Section>
   )
 }

@@ -2770,3 +2770,66 @@ async def set_uisp_key(
         key_uri, ui_url, expected_fingerprint, fallback_passwords, expected_mac,
         force,
     )
+
+
+# ── Appareils branchés derrière un CPE (LAN du client) ───────────────────────
+
+# Une seule commande, deux blocs balisés. La table ARP dit QUI est là maintenant
+# (entrées complètes `0x2` seulement), le fichier de baux DHCP du CPE donne le nom
+# que l'appareil s'est donné. `eth0` (airMAX), `eth0.1`/`br1` (LTU) : le LAN du
+# client — jamais `br0`/`ath0`, qui sont le côté management du réseau.
+_LAN_DEVICES_CMD = (
+    "echo '#ARP'; "
+    "awk '$3==\"0x2\" && ($NF==\"eth0\"||$NF==\"eth0.1\"||$NF==\"br1\")"
+    "{print $1,$4,$NF}' /proc/net/arp 2>/dev/null; "
+    "echo '#LEASES'; cat /tmp/dhcpd.leases 2>/dev/null"
+)
+
+
+def _read_lan_devices_sync(
+    host: str,
+    port: int,
+    username: str,
+    password: str,
+    expected_fingerprint: str | None,
+    fallback_passwords: list[str] | None,
+    expected_mac: str | None,
+) -> tuple[bool, str, str, str]:
+    """Lit (ARP, baux DHCP) d'un CPE. Retourne (ok, message, arp, leases).
+
+    ⚠️ Lecture seule : rien n'est écrit sur l'équipement, et le mot de passe de
+    secours qui aurait servi n'est pas promu en base (c'est un GET).
+    """
+    try:
+        transport, _fp, _used = _open_transport(
+            host, port, username, password, expected_fingerprint,
+            timeout=8, fallback_passwords=fallback_passwords,
+            expected_mac=expected_mac,
+        )
+    except Exception as exc:
+        return False, str(exc), "", ""
+    try:
+        _code, out = _exec_capture(transport, _LAN_DEVICES_CMD, timeout=10)
+    except Exception as exc:
+        return False, str(exc), "", ""
+    finally:
+        with contextlib.suppress(Exception):
+            transport.close()
+    arp, _, leases = out.partition("#LEASES")
+    return True, "OK", arp.replace("#ARP", "", 1), leases
+
+
+async def read_lan_devices(
+    host: str,
+    port: int,
+    username: str,
+    password: str,
+    expected_fingerprint: str | None = None,
+    fallback_passwords: list[str] | None = None,
+    expected_mac: str | None = None,
+) -> tuple[bool, str, str, str]:
+    """Version non bloquante de :func:`_read_lan_devices_sync`."""
+    return await asyncio.to_thread(
+        _read_lan_devices_sync, host, port, username, password,
+        expected_fingerprint, fallback_passwords, expected_mac,
+    )

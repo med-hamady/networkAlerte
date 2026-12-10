@@ -82,6 +82,8 @@ export const endpoints = {
   clientBroadcasts:     `${API_BASE}/client-broadcasts`,
   clientBroadcast:      (id: number) => `${API_BASE}/client-broadcasts/${id}`,
   deviceMetrics:        (id: number) => `${API_BASE}/devices/${id}/metrics/latest`,
+  // Appareils derrière un CPE : lecture LIVE par SSH (ARP + baux DHCP du CPE) — pas de refreshInterval.
+  deviceLanDevices:     (id: number) => `${API_BASE}/devices/${id}/lan-devices`,
   // Historique d'une courbe de la fiche (latence, capacité, débits) : soit une
   // fenêtre relative, soit une plage de dates (YYYY-MM-DD UTC, fin incluse —
   // même convention que /clients).
@@ -343,6 +345,16 @@ export async function changePassword(
 }
 
 export interface DiagResult { ok: boolean; message: string }
+
+/** Un appareil branché derrière un CPE (cf. `lan_devices_service`). */
+export interface LanDevice {
+  ip: string
+  mac: string
+  vendor: string | null      // fabricant d'après le préfixe MAC
+  random_mac: boolean        // MAC générée (téléphone…) : pas de fabricant à attendre
+  hostname: string | null    // nom annoncé en DHCP
+}
+export interface LanDevicesResult { ok: boolean; message: string; devices: LanDevice[] }
 
 export async function runDiag(url: string): Promise<DiagResult> {
   const res = await fetch(url, { method: 'POST' })

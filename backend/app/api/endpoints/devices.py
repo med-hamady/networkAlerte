@@ -19,6 +19,7 @@ from app.schemas.device import (
     DeviceCreate,
     DeviceRead,
     DeviceUpdate,
+    LanDevicesRead,
     LrRead,
     PtpLiteBeamRead,
     RocketRead,
@@ -30,6 +31,7 @@ from app.services import (
     crm_balance_service,
     device_service,
     fai_audit,
+    lan_devices_service,
     lan_discovery,
     lr_metric_history_service,
     lr_plan_service,
@@ -407,6 +409,23 @@ def _promote_lr_password(
             device.name, device.ip_address,
         )
         device.ssh_password = used
+
+
+@router.get("/{device_id}/lan-devices", response_model=LanDevicesRead,
+    dependencies=[Depends(require_permission(*DEVICE_READ_PERMISSIONS))],
+)
+async def get_lan_devices(
+    device_id: int,
+    db: AsyncSession = Depends(get_db),
+) -> LanDevicesRead:
+    """Appareils branchés derrière un CPE (MAC, IP, fabricant, nom DHCP).
+
+    Lecture **live** par SSH sur le CPE (table ARP + baux DHCP) — le routeur de
+    cœur ne voit que la MAC du CPE. Lecture seule, résultat gardé 30 s. Ne lève
+    pas sur un CPE injoignable : ``ok=false`` + ``message``, la fiche l'affiche.
+    """
+    device = await device_service.get_device(db, device_id)
+    return LanDevicesRead(**await lan_devices_service.get_lan_devices(device))
 
 
 @router.post("/{device_id}/check-ssh", response_model=DiagResult,

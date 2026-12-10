@@ -511,3 +511,19 @@ DeviceRead = (
     RocketRead | LrRead | UispPowerRead | UispSwitchRead | ClientModemRead
     | AirFiberRead | PtpLiteBeamRead
 )
+
+
+class LanDeviceRead(BaseModel):
+    """Un appareil branché derrière un CPE (lu dans son ARP + ses baux DHCP)."""
+
+    ip: str
+    mac: str
+    vendor: str | None = None      # fabricant (préfixe MAC) — None si MAC aléatoire/inconnue
+    random_mac: bool = False       # MAC générée (téléphone…) : pas de fabricant à attendre
+    hostname: str | None = None    # nom annoncé en DHCP, quand l'appareil en a un
+
+
+class LanDevicesRead(BaseModel):
+    ok: bool
+    message: str
+    devices: list[LanDeviceRead] = []

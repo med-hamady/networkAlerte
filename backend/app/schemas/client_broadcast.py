@@ -48,8 +48,14 @@ class BroadcastRead(BaseModel):
     audiences: list[str]
     message: str
     counts: BroadcastCounts
-    # Temps restant estimé (en file × écart), 0 quand rien n'attend.
+    # Temps restant estimé (en file × écart + pauses entre vagues), 0 quand rien n'attend.
     remaining_seconds: int
+    # Envoi par vagues (NULL = d'un seul tenant) : taille, pause, messages de la
+    # vague en cours, et heure de reprise quand une pause est en cours.
+    batch_size: int | None = None
+    batch_pause_seconds: int | None = None
+    batch_progress: int = 0
+    next_batch_at: datetime.datetime | None = None
 
 
 class BroadcastFailure(BaseModel):

@@ -34,6 +34,15 @@ class ClientBroadcast(Base):
     # Auteur : NULL sur un appel par clé API, qui ne porte aucune identité.
     created_by: Mapped[str | None] = mapped_column(String(150))
     finished_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True))
+    # Envoi par VAGUES : `batch_size` messages, puis `batch_pause_seconds` de
+    # pause. NULL = d'un seul tenant. `batch_progress` compte les messages de la
+    # vague en cours ; `next_batch_at` = la suivante ne part pas avant (NULL =
+    # aucune pause en cours).
+    batch_size: Mapped[int | None] = mapped_column(Integer)
+    batch_pause_seconds: Mapped[int | None] = mapped_column(Integer)
+    batch_progress: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                                server_default="0")
+    next_batch_at: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ClientBroadcastRecipient(Base):

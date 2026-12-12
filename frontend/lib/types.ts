@@ -1667,6 +1667,12 @@ export interface Broadcast {
   message: string
   counts: BroadcastCounts
   remaining_seconds: number
+  // Envoi par vagues (null = d'un seul tenant).
+  batch_size: number | null
+  batch_pause_seconds: number | null
+  batch_progress: number
+  // Heure de reprise quand une pause entre deux vagues est en cours.
+  next_batch_at: string | null
 }
 
 export interface BroadcastFailure {

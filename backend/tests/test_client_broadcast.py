@@ -295,3 +295,60 @@ async def test_the_queue_resumes_where_it_stopped(session, monkeypatch):
     assert await _drain(session, sender) == 1
     await session.refresh(b)
     assert b.status == "done"
+
+
+# ---------------------------------------------------------------------------
+# Envoi par vagues (N messages, puis une pause)
+# ---------------------------------------------------------------------------
+
+
+async def _batched(session, phones, *, size, pause):
+    b = await _broadcast(session, phones)
+    b.batch_size, b.batch_pause_seconds, b.batch_progress = size, pause, 0
+    await session.commit()
+    return b
+
+
+async def test_a_batch_stops_at_its_size_then_waits_for_the_pause(session):
+    b = await _batched(session, [f"4{i:07d}" for i in range(5)], size=2, pause=3 * 3600)
+    sender = _FakeSender()
+
+    assert await _drain(session, sender) == 2
+    await session.refresh(b)
+    assert b.status == "running"
+    assert b.next_batch_at is not None and b.batch_progress == 0
+    # Pendant la pause, le job ne touche à rien.
+    assert await _drain(session, sender) == 0
+    assert len(sender.calls) == 2
+
+
+async def test_the_next_batch_leaves_once_the_pause_is_over(session):
+    b = await _batched(session, [f"4{i:07d}" for i in range(5)], size=2, pause=3 * 3600)
+    sender = _FakeSender()
+    await _drain(session, sender)
+
+    b.next_batch_at = datetime.datetime.now(datetime.UTC) - datetime.timedelta(seconds=1)
+    await session.commit()
+    assert await _drain(session, sender) == 2
+    b.next_batch_at = datetime.datetime.now(datetime.UTC) - datetime.timedelta(seconds=1)
+    await session.commit()
+    assert await _drain(session, sender) == 1   # dernière vague, incomplète
+    await session.refresh(b)
+    assert b.status == "done"
+    assert len({to for to, _ in sender.calls}) == 5
+
+
+async def test_a_failure_counts_in_the_batch(session):
+    b = await _batched(session, ["40000001", "40000002", "40000003"], size=2, pause=60)
+    await _drain(session, _FakeSender(failing={"40000001"}))
+    assert await _statuses(session, b.id) == {
+        "40000001": "failed", "40000002": "sent", "40000003": "pending"}
+
+
+def test_remaining_time_includes_the_pauses():
+    b = ClientBroadcast(message="m", audiences="blocked", status="running",
+                        batch_size=100, batch_pause_seconds=3 * 3600, batch_progress=40)
+    # 250 en attente : 60 finissent la vague, puis 100, puis 90 → 2 pauses.
+    assert svc.estimate_remaining_seconds(b, 250, 4.0) == 250 * 4 + 2 * 3 * 3600
+    b.batch_size = None
+    assert svc.estimate_remaining_seconds(b, 250, 4.0) == 1000

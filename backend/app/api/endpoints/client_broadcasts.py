@@ -48,8 +48,11 @@ def _read(b: ClientBroadcast, counts: dict[str, int]) -> BroadcastRead:
         finished_at=b.finished_at, status=b.status,
         audiences=[a for a in b.audiences.split(",") if a],
         message=b.message, counts=c,
-        remaining_seconds=int(c.pending * get_settings().client_broadcast_delay_seconds)
-        if b.status == "running" else 0,
+        remaining_seconds=svc.estimate_remaining_seconds(
+            b, c.pending, get_settings().client_broadcast_delay_seconds),
+        batch_size=b.batch_size, batch_pause_seconds=b.batch_pause_seconds,
+        batch_progress=b.batch_progress or 0,
+        next_batch_at=b.next_batch_at if b.status == "running" else None,
     )
 
 

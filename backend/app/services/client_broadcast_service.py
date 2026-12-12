@@ -33,7 +33,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -156,6 +156,7 @@ async def running_broadcast(session: AsyncSession) -> ClientBroadcast | None:
 
 async def create_broadcast(
     session: AsyncSession, *, audiences: list[str], message: str, created_by: str | None,
+    batch_size: int | None = None, batch_pause_seconds: int | None = None,
 ) -> ClientBroadcast:
     """Fige les destinataires et met l'envoi en file. Ne commit pas.
 
@@ -169,6 +170,10 @@ async def create_broadcast(
         raise BroadcastError("Le message est vide")
     if len(message) > MAX_MESSAGE_LENGTH:
         raise BroadcastError(f"Message trop long ({len(message)} caractères, {MAX_MESSAGE_LENGTH} au plus)")
+    if (batch_size is None) != (batch_pause_seconds is None):
+        raise BroadcastError("Taille de vague et pause vont ensemble")
+    if batch_size is not None and (batch_size < 1 or batch_pause_seconds < 0):
+        raise BroadcastError("Taille de vague ≥ 1 et pause ≥ 0 exigées")
     if not get_settings().whatsapp_direct_available:
         raise BroadcastError(
             "WhatsApp n'est pas configuré sur le serveur (WHATSAPP_INSTANCE_ID / WHATSAPP_TOKEN)"
@@ -185,7 +190,8 @@ async def create_broadcast(
 
     broadcast = ClientBroadcast(
         message=message, audiences=",".join(audiences), status="running",
-        created_by=created_by,
+        created_by=created_by, batch_size=batch_size,
+        batch_pause_seconds=batch_pause_seconds, batch_progress=0,
     )
     session.add(broadcast)
     await session.flush()
@@ -198,8 +204,9 @@ async def create_broadcast(
     )
     await session.flush()
     logger.info(
-        "Message aux clients n° %d créé par %s — %d destinataire(s), catégories %s",
+        "Message aux clients n° %d créé par %s — %d destinataire(s), catégories %s%s",
         broadcast.id, created_by or "clé API", len(preview.recipients), broadcast.audiences,
+        f", vagues de {batch_size} puis {batch_pause_seconds} s de pause" if batch_size else "",
     )
     return broadcast
 
@@ -241,7 +248,33 @@ async def retry_failed(session: AsyncSession, broadcast: ClientBroadcast) -> int
         raise BroadcastError("Aucun échec à relancer")
     broadcast.status = "running"
     broadcast.finished_at = None
+    # La relance repart sur une vague neuve, sans attendre une pause héritée.
+    broadcast.batch_progress = 0
+    broadcast.next_batch_at = None
     return count
+
+
+def estimate_remaining_seconds(
+    broadcast: ClientBroadcast, pending: int, delay_s: float,
+    now: datetime.datetime | None = None,
+) -> int:
+    """Temps restant estimé : messages en file × écart, PLUS les pauses entre vagues."""
+    if broadcast.status != "running" or pending <= 0:
+        return 0
+    total = pending * delay_s
+    size, pause = broadcast.batch_size, broadcast.batch_pause_seconds
+    if size and pause:
+        now = now or datetime.datetime.now(datetime.UTC)
+        if broadcast.next_batch_at is not None and broadcast.next_batch_at > now:
+            # En pause : la vague suivante repart de zéro.
+            total += (broadcast.next_batch_at - now).total_seconds()
+            left_in_batch = size
+        else:
+            left_in_batch = size - (broadcast.batch_progress or 0)
+        beyond = pending - left_in_batch
+        if beyond > 0:
+            total += -(-beyond // size) * pause  # nombre de pauses restantes
+    return int(total)
 
 
 async def cancel(session: AsyncSession, broadcast: ClientBroadcast) -> int:
@@ -310,12 +343,16 @@ async def process_queue(
     await session.commit()
 
     while True:
+        now = datetime.datetime.now(datetime.UTC)
         row = (
             await session.execute(
                 select(ClientBroadcastRecipient, ClientBroadcast)
                 .join(ClientBroadcast, ClientBroadcast.id == ClientBroadcastRecipient.broadcast_id)
                 .where(ClientBroadcast.status == "running",
-                       ClientBroadcastRecipient.status == "pending")
+                       ClientBroadcastRecipient.status == "pending",
+                       # Envoi par vagues en pause : il attend son heure.
+                       or_(ClientBroadcast.next_batch_at.is_(None),
+                           ClientBroadcast.next_batch_at <= now))
                 .order_by(ClientBroadcast.id, ClientBroadcastRecipient.id)
                 .limit(1)
             )
@@ -337,6 +374,16 @@ async def process_queue(
             recipient.error = detail[:300]
             logger.warning("Message aux clients n° %d — échec vers %s : %s",
                            broadcast.id, recipient.phone, detail)
+        if broadcast.batch_size:
+            broadcast.next_batch_at = None
+            broadcast.batch_progress = (broadcast.batch_progress or 0) + 1
+            if broadcast.batch_progress >= broadcast.batch_size:
+                broadcast.batch_progress = 0
+                broadcast.next_batch_at = datetime.datetime.now(datetime.UTC) + datetime.timedelta(
+                    seconds=broadcast.batch_pause_seconds or 0)
+                logger.info("Message aux clients n° %d — vague de %d terminée, suivante à %s",
+                            broadcast.id, broadcast.batch_size,
+                            broadcast.next_batch_at.isoformat(timespec="minutes"))
         await session.commit()
         handled += 1
 

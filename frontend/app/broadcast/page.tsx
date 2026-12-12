@@ -445,6 +445,10 @@ function BroadcastPanel({
           </p>
         </div>
 
+        {data.batch_size != null && (
+          <BatchInfo data={data} />
+        )}
+
         <p className="text-xs text-blue-400">
           Destinataires : {data.audiences.map((a) => AUDIENCE_LABEL[a] ?? a).join(', ')}
         </p>
@@ -564,6 +568,29 @@ function History({
         </div>
       )}
     </section>
+  )
+}
+
+function BatchInfo({ data }: { data: BroadcastDetail }) {
+  const size = data.batch_size ?? 0
+  const { counts } = data
+  const totalBatches = size > 0 ? Math.ceil(counts.total / size) : 0
+  const doneBatches = size > 0 ? Math.floor((counts.sent + counts.failed) / size) : 0
+  const paused = data.status === 'running' && data.next_batch_at != null
+    && new Date(data.next_batch_at).getTime() > Date.now()
+  return (
+    <div className={`rounded-lg border px-3 py-2 text-sm ${paused
+      ? 'border-amber-300 bg-amber-50 text-amber-900' : 'border-blue-100 bg-blue-50 text-blue-900'}`}>
+      <p>
+        Envoi par vagues de <b>{size}</b>, pause de {formatDuration(data.batch_pause_seconds ?? 0)} entre deux
+        {' · '}{doneBatches} / {totalBatches} vague{totalBatches > 1 ? 's' : ''} terminée{doneBatches > 1 ? 's' : ''}
+      </p>
+      {paused ? (
+        <p className="mt-0.5 font-semibold">En pause — prochaine vague le {formatTs(data.next_batch_at)}</p>
+      ) : data.status === 'running' && (
+        <p className="mt-0.5 text-xs text-blue-400">Vague en cours : {data.batch_progress} / {size}</p>
+      )}
+    </div>
   )
 }
 

@@ -182,7 +182,11 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:3000"
 
     # PostgreSQL
-    postgres_host: str = "postgres"
+    # ⚠️ Le POINT FINAL est voulu (2026-12-21) : « nom complet, n'ajoute aucun
+    # suffixe ». Sans lui, glibc essaie aussi `postgres.<domaine de recherche>`,
+    # que le DNS interne de Docker transmet au DNS de l'hôte — et un DNS externe
+    # en panne (192.168.0.33 sur eno3) coupait le système de sa propre base.
+    postgres_host: str = "postgres."
     postgres_port: int = 5432
     postgres_user: str = "supervisor"
     postgres_password: str = "supervisor_dev_password"
@@ -602,6 +606,15 @@ class Settings(BaseSettings):
     # out of band. So we re-attempt an abandoned LR once every N hours — slow
     # enough to stay quiet, often enough to heal without a manual unstick.
     client_block_abandon_retry_hours: int = 6
+
+    # Relais du ROUTEUR quand la coupure n'est plus reconfirmée sur le LR depuis
+    # N minutes (client_block_service.block_confirmation_stale). Le renforcement
+    # reconfirme toutes les 120 s : 30 min = une quinzaine d'échecs d'affilée.
+    # Sans cette règle, un LR jamais abandonné mais dont le SSH échoue sans fin
+    # (cas BOUDOUKAMARA, 2026-12-21) n'était couvert par personne : un reboot lui
+    # rendait l'accès. 0 = règle désactivée. ⚠️ Rester bien au-dessus de la durée
+    # d'un tour du renforcement, sinon un tour lent poserait des règles inutiles.
+    client_block_router_fallback_after_minutes: int = 30
 
     # Default block flavour applied when the operator doesn't pick one:
     #   "full"          → shut the LR LAN port (total cut).

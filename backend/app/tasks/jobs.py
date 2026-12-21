@@ -48,6 +48,7 @@ from app.core.alert_constants import AT_SWITCH_PORT_SPEED_LOW as AT_SWITCH_PORT_
 from app.core.alert_constants import AT_UISP_POWER_UNREACH as AT_POWER_UNREACH
 from app.core.alert_constants import AT_VOLTAGE_ANOMALY as AT_VOLT_ANOMALY
 from app.core.config import get_settings
+from app.db.errors import is_db_connect_failure
 from app.db.session import async_session_factory
 from app.models.alert_state import AlertState
 from app.models.audit_log import AuditLog
@@ -135,20 +136,8 @@ def _retryable_db_conflict(exc: BaseException) -> bool:
 # vraie panne, et elle doit se voir.
 _JOB_DB_CONNECT_MAX_RETRIES = 1
 _JOB_DB_CONNECT_RETRY_S = 2.0
-_DB_CONNECT_FRAMES = ("sqlalchemy/pool/", "asyncpg/connect_utils", "asyncpg/connection")
-
-
-def _db_connect_failure(exc: BaseException) -> bool:
-    """True si ``exc`` est un échec à l'OUVERTURE d'une connexion à la base."""
-    if not isinstance(exc, (OSError, DBAPIError)):
-        return False
-    tb = exc.__traceback__
-    while tb is not None:
-        path = tb.tb_frame.f_code.co_filename.replace("\\", "/")
-        if any(marker in path for marker in _DB_CONNECT_FRAMES):
-            return True
-        tb = tb.tb_next
-    return False
+# Détection partagée avec `client_block_service._fan_out` (cf. app/db/errors.py).
+_db_connect_failure = is_db_connect_failure
 
 
 def _timed_job(fn):

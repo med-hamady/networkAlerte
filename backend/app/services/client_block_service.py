@@ -41,6 +41,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import ADULT_CONTENT_KEY, CONTENT_BLOCK_LABELS, get_settings
+from app.db.errors import is_db_connect_failure
 from app.models.device import Lr
 from app.schemas.device import normalize_mac
 from app.services import fai_audit, mikrotik_service, ssh_service
@@ -175,6 +176,12 @@ _SSH_CONCURRENCY = asyncio.Semaphore(10)
 # les places sont occupées.
 _ENFORCE_FANOUT = 8
 
+# Attentes avant chaque rejeu d'un LR dont la connexion à la base n'a pas pu
+# s'ouvrir (cf. `_fan_out`). Deux rejeux : une résolution DNS ratée se rattrape
+# presque toujours au suivant ; au-delà, la panne est réelle et doit se voir
+# (le LR est alors journalisé « échec inattendu » comme avant).
+_FANOUT_DB_CONNECT_RETRY_S: tuple[float, ...] = (2.0, 5.0)
+
 
 def _default_session_factory() -> Callable[[], AsyncSession]:
     # Import tardif : `app.db.session` crée le moteur à l'import, ce que les tests
@@ -200,19 +207,41 @@ async def _fan_out(
     Un LR qui lève est journalisé et compte zéro. En série, une exception
     abandonnait tout le reste du tour : des clients restaient en ligne à cause de
     l'erreur d'un autre.
+
+    ⚠️ **Échec d'OUVERTURE de connexion à la base → le LR est REJOUÉ**, pas sauté
+    (``_FANOUT_DB_CONNECT_RETRY_S``). Mesuré le 2026-12-21 : 8069 sauts en 24 h sur
+    ``socket.gaierror`` (DNS de l'hôte qui expirait sur ``postgres.localdomain``),
+    ~20 clients par tour, toujours les PREMIERS de la liste — ceux qui ouvrent les
+    nouvelles connexions du pool. Le rejeu de ``jobs._timed_job`` ne voyait rien :
+    l'exception est attrapée ici, LR par LR, avant de remonter au job. Rejouer le
+    LR entier est sûr : couper/rétablir sur le LR et poser/retirer la règle
+    routeur sont idempotents.
     """
     fanout = asyncio.Semaphore(_ENFORCE_FANOUT)
 
     async def _one(lr_id: int) -> int:
         async with fanout:
-            try:
-                async with session_factory() as session:
-                    return await worker(session, lr_id)
-            except Exception:  # noqa: BLE001 — un LR ne doit pas casser le tour
-                logger.exception(
-                    "%s: LR id=%d — échec inattendu, ignoré pour ce cycle", label, lr_id,
-                )
-                return 0
+            for attempt in range(len(_FANOUT_DB_CONNECT_RETRY_S) + 1):
+                try:
+                    async with session_factory() as session:
+                        return await worker(session, lr_id)
+                except Exception as exc:  # noqa: BLE001 — un LR ne doit pas casser le tour
+                    if attempt < len(_FANOUT_DB_CONNECT_RETRY_S) and is_db_connect_failure(exc):
+                        delay = _FANOUT_DB_CONNECT_RETRY_S[attempt]
+                        logger.warning(
+                            "%s: LR id=%d — connexion à la base impossible (%s: %s), "
+                            "rejeu %d/%d dans %.0f s",
+                            label, lr_id, type(exc).__name__, exc,
+                            attempt + 1, len(_FANOUT_DB_CONNECT_RETRY_S), delay,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    logger.exception(
+                        "%s: LR id=%d — échec inattendu, ignoré pour ce cycle",
+                        label, lr_id,
+                    )
+                    return 0
+            return 0  # inatteignable : la dernière tentative retourne ou journalise
 
     return sum(await asyncio.gather(*(_one(lr_id) for lr_id in lr_ids)))
 
@@ -419,7 +448,26 @@ async def _neutralize_other(lr: Lr) -> None:
 # l'est — le routeur ne garde que les irréductibles.
 
 
-def desired_router_block(lr: Lr) -> bool:
+def block_confirmation_stale(
+    enforced_at: datetime.datetime | None, now: datetime.datetime | None = None,
+) -> bool:
+    """La dernière coupure confirmée sur le LR est-elle trop ancienne pour s'y fier ?
+
+    Le renforcement reconfirme chaque client coupé toutes les 120 s et met
+    ``client_block_enforced_at`` à jour à chaque succès. Une confirmation plus
+    vieille que ``client_block_router_fallback_after_minutes`` veut donc dire que
+    des dizaines de tentatives d'affilée ont échoué — et qu'un reboot du LR a pu
+    rouvrir l'accès sans que personne ne le recoupe. ``0`` désactive la règle.
+    """
+    if enforced_at is None:
+        return False
+    minutes = get_settings().client_block_router_fallback_after_minutes
+    if minutes <= 0:
+        return False
+    return enforced_at < (now or _now()) - datetime.timedelta(minutes=minutes)
+
+
+def desired_router_block(lr: Lr, *, include_stale: bool = True) -> bool:
     """Le routeur doit-il couper ce client ?
 
     Règle entièrement dérivée de l'état déjà stocké — aucune colonne d'intention
@@ -432,11 +480,23 @@ def desired_router_block(lr: Lr) -> bool:
         clé d'hôte, mauvaise identité) : le job ne le retentera plus, donc un
         client coupé autrefois puis dont le LR a rebooté resterait en ligne
         indéfiniment sans ce second cas.
+      - **coupure plus reconfirmée depuis trop longtemps**
+        (:func:`block_confirmation_stale`, 30 min par défaut — ajouté le
+        2026-12-21). Cas vécu : `46799282-BOUDOUKAMARA`, port SSH ouvert mais
+        chaque session échouait (`timed out`, `No existing session`) — ni jamais
+        coupé, ni abandonné, donc AUCUNE des deux règles ci-dessus ne le
+        couvrait : s'il redémarrait son LR, il naviguait sans que rien ne le
+        recoupe.
 
     On ne se base délibérément PAS sur « la dernière tentative a échoué » : un
     échec transitoire (paquet perdu) ferait poser puis retirer une règle à chaque
-    cycle, et le routeur passerait son temps à encaisser ce va-et-vient. Les deux
-    conditions ci-dessus sont stables.
+    cycle, et le routeur passerait son temps à encaisser ce va-et-vient. Les
+    conditions ci-dessus sont stables — la troisième aussi : il faut 30 min
+    d'échecs ININTERROMPUS pour la remplir, et un seul succès la lève. Un LR
+    instable bascule donc au plus une fois toutes les 30 min, pas à chaque cycle.
+
+    ``include_stale=False`` ne sert qu'à :func:`_reconcile_router` pour savoir si
+    une pose de règle repose sur la SEULE péremption (cf. ``defer_stale_block``).
 
     Volontairement indépendant de `block_mode` : une règle routeur est un DROP
     total, donc un client en `whatsapp_only` dont le LR est injoignable perd aussi
@@ -444,7 +504,9 @@ def desired_router_block(lr: Lr) -> bool:
     """
     if not lr.client_blocked:
         return False
-    return lr.client_block_enforced_at is None or lr.block_unenforceable_reason is not None
+    if lr.client_block_enforced_at is None or lr.block_unenforceable_reason is not None:
+        return True
+    return include_stale and block_confirmation_stale(lr.client_block_enforced_at)
 
 
 # ── Par quel mécanisme un client est-il coupé, MAINTENANT ? ─────────────────
@@ -505,12 +567,19 @@ def enforcement_state_of(lr: Lr) -> str | None:
     )
 
 
-async def _reconcile_router(lr: Lr) -> str | None:
+async def _reconcile_router(lr: Lr, *, defer_stale_block: bool = False) -> str | None:
     """Aligne le routeur sur l'état désiré. Retourne un message si on a agi.
 
     N'appelle le routeur QUE sur transition (désir ≠ ce qui est posé) : sans ce
     garde-fou, la réconciliation ouvrirait une session API par client bloqué à
     chaque cycle de 120 s, ce qui saturerait le routeur.
+
+    ``defer_stale_block=True`` (appel AVANT la tentative SSH du renforcement) :
+    une pose justifiée par la SEULE péremption de la confirmation est remise à
+    l'appel d'APRÈS le SSH. Sinon, sur un LR qui répond de nouveau, on poserait la
+    règle pour la retirer quelques secondes plus tard dans le même cycle. ⚠️ Ne
+    diffère QUE la pose : une règle déjà posée n'est jamais retirée ici sur ce
+    motif.
 
     Un échec laisse `router_blocked` inchangé → l'écart persiste et le cycle
     suivant réessaie. Ne lève jamais.
@@ -521,6 +590,8 @@ async def _reconcile_router(lr: Lr) -> str | None:
     desired = desired_router_block(lr)
     if desired == lr.router_blocked:
         return None  # déjà aligné — aucun appel au routeur
+    if defer_stale_block and desired and not desired_router_block(lr, include_stale=False):
+        return None  # pose due à la seule péremption : décidée après le SSH
 
     if desired:
         ok, msg = await mikrotik_service.block_by_mac(
@@ -935,8 +1006,10 @@ async def _enforce_one_block(session: AsyncSession, lr_id: int) -> int:
     await session.commit()
 
     # Plan routeur d'abord : il ne dépend ni du SSH ni de l'état d'abandon,
-    # et c'est lui qui garantit la coupure quand le LR ne répond pas.
-    await _reconcile_router(lr)
+    # et c'est lui qui garantit la coupure quand le LR ne répond pas. La pose
+    # due à une confirmation PÉRIMÉE est différée après la tentative SSH (qui
+    # peut la rafraîchir) — ou décidée dans les branches sans SSH ci-dessous.
+    await _reconcile_router(lr, defer_stale_block=True)
 
     if lr.block_unenforceable_reason is not None and not _abandon_retry_due(lr):
         await session.commit()  # persiste l'éventuel changement côté routeur
@@ -948,6 +1021,7 @@ async def _enforce_one_block(session: AsyncSession, lr_id: int) -> int:
             "— ordre non garanti",
             lr.name, lr.id,
         )
+        await _reconcile_router(lr)  # aucune tentative SSH : la péremption tranche ici
         await session.commit()
         return 0
 
@@ -955,6 +1029,7 @@ async def _enforce_one_block(session: AsyncSession, lr_id: int) -> int:
         # Sans IP, le LR est hors du sweep de ping et injoignable en SSH : rien
         # à tenter localement. Le routeur (réconcilié ci-dessus) le couvre. Cas
         # des clients « hors supervision » bloqués en masse sur le routeur.
+        await _reconcile_router(lr)  # aucune tentative SSH : la péremption tranche ici
         await session.commit()
         return 0
 
